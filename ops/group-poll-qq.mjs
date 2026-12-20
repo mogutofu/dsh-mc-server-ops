@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { QqApi } from './qq-bridge.mjs'
-import { stableCreateKey } from './group-poll.mjs'
+import { stableCreateKey, stripLeadingQqMentions } from './group-poll.mjs'
 
 export function defaultQqbotPrefsPath() {
   return join(homedir(), '.dsh-qqbot', 'model-prefs.json')
@@ -91,6 +91,7 @@ export function extractQqEnvelopeFromText(raw) {
   const senderOpenid = m[1]
   let content = text.slice(m.index + m[0].length + 1)
   content = content.replace(/ \(@you\)$/, '')
+  content = stripLeadingQqMentions(content)
   return {
     ok: true,
     senderOpenid,

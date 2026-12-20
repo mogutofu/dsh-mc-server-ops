@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2 — 2026-12-20
+
+- fix: 修复群里必须 `@小铜` 才能触发时「确认发布」死锁。qqbot 在部分版本/群 mention 形态下会把 `<@!appId>` / `<@openid>` 或 `@昵称` 留在可信消息正文开头；之前确认校验把整段正文与干净短句比较，导致 `@小铜 确认发布` 永远被判为不是确认；不 @ 又收不到消息。现在在可信正文解析和确认短句校验里只剥离最前面的 QQ mention 标记/昵称，再严格匹配确认词；普通聊天和「确认发布，但是我改主意了」仍不会通过。该归一化也覆盖所有带 @ 前缀的确定性短命令（投 2、撤票、投票结果等）。
+- test: `test/group-poll.mjs` 增至 306 条断言，新增 `<@EFF…> 确认发布`、`@小铜-AIMC服务器助手 确认发布`、多 mention、反例（“算了不要发”/“确认发布，但是…”）以及带 mention 的可信消息解析与端到端确认创建覆盖；`npm run check` / `npm test` 通过。
+- docs: README 更新 0.8.2 版本与 @ 确认说明。
+
 ## 0.8.1 — 2026-12-20
 
 - fix: 兼容 **qqbot 0.5.3** 的群会话身份映射。0.5.3 的 session ID 是 `SHA-256("qqbot:<appId>:<scope>:<peerId>")` 确定性派生，正常会话不会生成 `~/.dsh-qqbot/model-prefs.json`，导致 0.8.0 在另一台 qqbot 0.5.3 机器上稳定报「读不到 QQ 群的会话映射」。0.8.1 在原有可逆、带备份、幂等标记的 qqbot 0.5.3 `dist/transport/inbound.js` 抓取钩子里升级 v2：继续写 `qq-keys.txt`，同时把 `sessionId → groupOpenid` 写入 `<server.dir>/ops/data/qq-poll-sessions/<sessionId>.json`；不改 profile 的 `node_modules` 源文件（仍使用既有 `.bak` 备份/可删标记方案）。旧钩子块保留并与 v2 块共存；新版本 qqbot 0.5.5 仍走只读 `model-prefs.json`。

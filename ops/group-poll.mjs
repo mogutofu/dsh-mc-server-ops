@@ -576,9 +576,24 @@ function normalizeCommandBase(raw) {
 
 function stripTrailingPunctuation(s) { return s.replace(/[。.!！~～?？]+$/g, '').trim() }
 
+/**
+ * 去掉消息最前面的 QQ @ 标记/昵称前缀。群聊开启 requireMention 时，用户发
+ * 「@小铜 确认发布」，qqbot 可能在正文里留下 `<@!appId>` / `<@openid>` 或
+ * `@昵称`；只剥离最前面的 mention，不能借后续任意文字冒充确认短句。
+ */
+export function stripLeadingQqMentions(raw) {
+  let text = String(raw == null ? '' : raw)
+  for (let i = 0; i < 8; i++) {
+    const m = /^\s*(?:<@!?[A-Za-z0-9:_-]{1,128}>|@[^\s@]{1,64})\s*/.exec(text)
+    if (!m) break
+    text = text.slice(m[0].length)
+  }
+  return text.trim()
+}
+
 /** 本人明确确认预览时才可发布的短句；供命令解析与 confirm 动作的服务端校验共用。 */
 export function isConfirmMessage(raw) {
-  const text = stripTrailingPunctuation(normalizeCommandBase(raw).replace(/\s+/g, ' ').trim())
+  const text = stripTrailingPunctuation(normalizeCommandBase(stripLeadingQqMentions(raw)).replace(/\s+/g, ' ').trim())
   return /^(?:确认|确认发布|确认创建|确认发布吧|确认发起|就这样发|发布吧|确定)$/.test(text)
 }
 
