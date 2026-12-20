@@ -7,7 +7,7 @@
 
 **在 QQ 群里管理 Minecraft 服务器。** 服主不用开电脑、不用记命令——群里发一句话，就能查状态、启停服务器、绑白名单、投票授权；还能单独发起匿名/公开、单选/限定多选的 QQ 群意见投票；游戏聊天还能直通 QQ 群，不经过 AI、不耗 token。
 
-> 当前版本 **0.8.0** · 更新于 **2026-12-20** · 以本页和 [npm](https://www.npmjs.com/package/dsh-mc-server-ops) 为准
+> 当前版本 **0.8.1** · 更新于 **2026-12-20** · 以本页和 [npm](https://www.npmjs.com/package/dsh-mc-server-ops) 为准
 
 ## 它解决什么问题
 
@@ -410,7 +410,7 @@ node test/mc-exchange.mjs
 
 ## QQ 群意见投票（独立，多选）
 
-> **0.8.0 新增。** 它和上面三种「投票」完全不是一件事：不复用 `mc_server` 的 `vote-start / vote-approve / vote-reject`，不改 `votes.json`、`vote.*`、天气/时间投票或 `/mc-ai` 小铜的人设权限门槛。群投票结果**只做意见汇总**，绝不自动放权、执行命令、改白名单、操作服务器或宣布有约束力的通过。唯一入口是新工具 `group_poll`。
+> **0.8.0 新增；0.8.1 修复 qqbot 0.5.3 的群会话映射兼容。** 它和上面三种「投票」完全不是一件事：不复用 `mc_server` 的 `vote-start / vote-approve / vote-reject`，不改 `votes.json`、`vote.*`、天气/时间投票或 `/mc-ai` 小铜的人设权限门槛。群投票结果**只做意见汇总**，绝不自动放权、执行命令、改白名单、操作服务器或宣布有约束力的通过。唯一入口是新工具 `group_poll`。
 
 ### 在群里怎么用
 
@@ -493,12 +493,12 @@ npm test                 # v071 旧自检 + test/group-poll.mjs 群投票全离�
 npm run test:group-poll  # 只跑群投票
 ```
 
-### 已知限制与未验证项（0.8.0）
+### 已知限制与未验证项（0.8.1）
 
-- **当前没有无模型快速路径。** 本机安装的 `@tencent-connect/dsh-qqbot 0.5.5` 没有公开的入站中间件/DSH `im` 钩子；现有群服互通的 qqbot 抓取钩子指向旧 `dist` 布局，不能用来写投票入站数据。本插件没有修改 qqbot/profile/`node_modules`；短命令也需要先在群里 `@小铜` 触发会话，再由模型原样调用 `group_poll`。因此短命令仍会消耗模型调用，`@` 触发行为遵循 qqbot 当前 `requireMention` 设置。
-- 群投票身份解析依赖 qqbot 0.5.x 的只读 `~/.dsh-qqbot/model-prefs.json`（`sessionIds` 里 `qqbot:<appId>:group:<groupOpenid>` → DSH sessionId）与当前 DSH 用户消息里的 qqbot 发送者前缀。上游若改格式/存储位置，身份核验会**安全失败**（返回无法确认身份，不会退回相信模型参数）；届时应升级适配层后再用。
+- **当前没有无模型快速路径。** qqbot 0.5.3 / 0.5.5 都没有公开的入站中间件/DSH `im` 拦截口；本插件沿用既有的 qqbot 入站抓取钩子（只针对 0.5.3 的 `dist/transport/inbound.js`，带备份、可删标记、幂等升级）写入群 openid 与会话映射，它不拦截消息，短命令仍需要在群里 `@小铜` 触发会话，再由模型原样调用 `group_poll`。因此短命令仍会消耗模型调用，`@` 触发行为遵循 qqbot 当前 `requireMention` 设置。
+- 群投票身份解析依赖当前 DSH 用户消息里的 qqbot 发送者前缀，以及群会话映射：**qqbot 0.5.3** 走上述入站钩子写到 `<server.dir>/ops/data/qq-poll-sessions/<sessionId>.json` 的 `sessionId → groupOpenid` 小文件（0.5.3 正常会话不写 `model-prefs.json`，因为它用确定性 SHA-256 session ID）；**qqbot 0.5.5** 走只读 `~/.dsh-qqbot/model-prefs.json` 的 `sessionIds`。两路映射都没有、损坏或互相矛盾时，身份核验会**安全失败**（返回无法确认身份，不会退回相信模型参数）；更新 qqbot/DSH 后若布局改变，先重启以重新应用钩子，再用 `group_poll` 的失败原因判断是否需要升级适配层。
 - 身份解析只接受当前轮唯一的真人 `user/message`（`source.kind=user`），合成上下文/目标续写不算；同一轮合并了多条真人消息、正文里出现 qqbot 控制标记（如伪造 `[Current message]`/`[Chat history ends]`/引用结束标记）或多个 sender 边界时会安全失败，不猜发送者。确认预览要求**当前可信消息本身**是「确认发布」等确认短句，模型不能只靠 tool 参数声称用户确认。
-- **未做真实 QQ 群烟测、未发测试消息、未重启本地 DSH、未发布 npm/GitHub Release。** 0.8.0 的验证全部离线：`test/group-poll.mjs` 使用临时目录、假时钟、假发送器、假身份；也保留了旧自检通过。真实 QQ 群的主动消息配额、`QqApi` 凭据是否可用、群昵称清洗后的实际渲染，以及重启 DSH 后的客户端设置页，需要用户在授权下另行验证。
+- **真实 QQ 群链路只做了有限的本地/远程诊断。** 0.8.0 发布后用本机绑定的 qqbot 0.5.5 群会话确认了工具/会话映射路径；另一台 qqbot 0.5.3 机器的 session log、`qq-keys.txt` 和 qqbot 源码确认了 0.5.3 的确定性 session ID/缺少 `model-prefs.json` 的根因，0.8.1 的钩子映射修复由离线测试覆盖。0.8.1 更新到 qqbot 0.5.3 机器后，仍需一次实群消息确认新钩子生效、真实 QQ 主动消息配额和群昵称渲染；`test/group-poll.mjs` 使用临时目录、假时钟、假发送器、假身份，不调用真实模型/QQ。
 - **即时卡/回执依赖当前模型回复链路。** 如果模型没有按工具结果原样转交，用户可能看不到当次卡/回执；已经落盘的票不会因此回滚或重算。只有异步终局公告由插件自己持久化重试；DSH/qqbot 对当前回合回复的发送失败不在这个 outbox 内。
 - 仅主路径是文本 Markdown/纯文本；未使用也未验证 QQ 原生群投票、按钮、消息编辑/撤回/置顶。主动终局公告依赖 `bridge.appId/appSecret` 或本机 qqbot 凭据自动读取；缺凭据时会退避重试，不会声称已送达。
 - 未修改 mc-ai 模组（dsh-mc-ai-chat）、AIMCmarket 模组、`/mc-ai`、`/mc-exchange`、游戏内 `/weather`、`/vote`、服务端文件或任何模组协议。
@@ -608,7 +608,7 @@ Paper / Spigot / Purpur / Folia / Leaves、Forge / NeoForge / Fabric / Quilt、A
 不是。默认 `anonymous=true` 时，群公告、最终结果、普通工具返回和模型上下文只含聚合统计，没有查看个人选票的工具；但本机私有状态为了改票/防重仍保存 `openid → 当前选票`，所以它是**不公开投票人**，不是加密匿名。只有发起人明确设为公开投票人时，才展示清洗后的群昵称，仍不展示 openid。
 
 **群里发「投 2」为什么不经过模型就不行？**
-本机 `dsh-qqbot 0.5.5` 没有公开的无模型入站拦截口，本插件不修改 qqbot 或 profile 文件；所以目前要在群里 `@小铜` 触发，由模型把 `group_poll action=command` 原样转交插件，规则/身份/票数/时间仍全部由插件确定性校验。没有可用的支持接口来做“零模型快速路径”，不是漏做了配置。
+`dsh-qqbot 0.5.3` 和 `0.5.5` 都没有公开的无模型入站拦截口，所以目前要在群里 `@小铜` 触发，由模型把 `group_poll action=command` 原样转交插件，规则/身份/票数/时间仍全部由插件确定性校验。群会话映射在 0.5.3 走本插件既有的带备份入站抓取钩子，在 0.5.5 走只读 `model-prefs.json`；没有可用的支持接口来做“零模型快速路径”，不是漏做了配置。
 
 ## License
 

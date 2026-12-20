@@ -207,6 +207,24 @@ export function readQqbotGroupSessionMap(filePath = defaultQqbotPrefsPath()) {
 }
 
 /**
+ * qqbot 0.5.3 正常会话不写 model-prefs.json（它的 sessionId 是 sessionKey 的确定性哈希），
+ * 由本插件 qqbot-hook 在入站时把 sessionId → groupOpenid 写到独立映射文件。
+ * 只读取当前会话对应的单个小 JSON；文件缺失/损坏/scope 不符都 fail-closed。
+ */
+export function readHookSessionGroup(sessionId, sessionDir) {
+  if (!sessionId || !sessionDir) return { ok: false, reason: 'hook-map-unavailable' }
+  const safeId = String(sessionId).replace(/[^A-Za-z0-9._-]/g, '_')
+  const file = join(String(sessionDir), safeId + '.json')
+  let doc
+  try { doc = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } catch { return { ok: false, reason: 'hook-map-unavailable' } }
+  if (!doc || typeof doc !== 'object' || typeof doc.groupOpenid !== 'string' || !doc.groupOpenid
+    || /\s/.test(doc.groupOpenid) || (doc.sessionId !== undefined && String(doc.sessionId) !== String(sessionId))) {
+    return { ok: false, reason: 'hook-map-invalid' }
+  }
+  return { ok: true, groupOpenid: doc.groupOpenid }
+}
+
+/**
  * 解析当前工具调用对应的可信群成员身份。
  * 绝不读取模型填写的 actor/openid/channel；只读最新 user/message 中 qqbot 注入的
  * senderTag 与 qqbot 的 sessionId → groupOpenid 映射。
@@ -218,9 +236,22 @@ export function resolveTrustedGroupPollPrincipal(options = {}) {
   const envelope = extractLatestQqUserEnvelope(agent)
   if (!envelope.ok) return { ok: false, reason: envelope.reason, error: '无法从当前消息核验 QQ 群成员身份（私聊、转发消息或身份格式异常都不能参与群投票）。' }
   const prefs = readQqbotGroupSessionMap(options.prefsPath || defaultQqbotPrefsPath())
-  if (!prefs.ok) return { ok: false, reason: prefs.reason, error: '暂时读不到 QQ 群的会话映射，无法确认你属于哪个群；这次没有记录任何投票。' }
-  const groupOpenid = prefs.map[sessionId]
-  if (!groupOpenid) return { ok: false, reason: 'not-group-session', error: '当前会话没有可核验的 QQ 群身份映射（私聊、转发消息或本机会话不能参与群投票）。' }
+  const hook = options.sessionDir ? readHookSessionGroup(sessionId, options.sessionDir) : { ok: false, reason: 'hook-map-unavailable' }
+  const fromPrefs = prefs.ok ? prefs.map[sessionId] : ''
+  const fromHook = hook.ok ? hook.groupOpenid : ''
+  if (fromPrefs && fromHook && fromPrefs !== fromHook) {
+    return { ok: false, reason: 'ambiguous-session-map', error: '当前会话的 QQ 群映射来源互相矛盾；这次没有记录任何投票。' }
+  }
+  const groupOpenid = fromHook || fromPrefs
+  if (!groupOpenid) {
+    if (!prefs.ok && !hook.ok) {
+      return {
+        ok: false, reason: hook.reason === 'hook-map-invalid' ? hook.reason : prefs.reason,
+        error: '暂时读不到 QQ 群的会话映射（当前 qqbot 的会话映射文件尚未生成或版本不兼容）；这次没有记录任何投票。',
+      }
+    }
+    return { ok: false, reason: 'not-group-session', error: '当前会话没有可核验的 QQ 群身份映射（私聊、转发消息或本机会话不能参与群投票）。' }
+  }
   const name = envelope.displayName
   const content = envelope.content
   const groupKey = String(groupOpenid)

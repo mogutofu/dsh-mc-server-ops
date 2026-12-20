@@ -1,7 +1,7 @@
 // QQ 群意见投票离线自测：无网络、无真实 QQ、无真实模型、无生产数据。
 // 全部使用临时目录、假时钟、假发送器和假身份；运行：node test/group-poll.mjs
 import {
-  mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,8 +14,9 @@ import {
 } from '../ops/group-poll.mjs'
 import {
   createQqPollOutboxSender, extractLatestQqUserEnvelope, extractQqEnvelopeFromText,
-  readQqbotGroupSessionMap, redactQqTransportError, resolveTrustedGroupPollPrincipal,
+  readHookSessionGroup, readQqbotGroupSessionMap, redactQqTransportError, resolveTrustedGroupPollPrincipal,
 } from '../ops/group-poll-qq.mjs'
+import { HOOK_MARKER, patchInboundSource } from '../ops/qqbot-hook.mjs'
 
 let failed = 0
 let passed = 0
@@ -234,11 +235,13 @@ section('不可信文本清洗、长度与选项重复/过少')
   const root = 'D:\\mc\\server'
   check('私有群投票路径识别：状态/损坏备份/日志/父目录', isGroupPollPrivatePath('D:\\mc\\server\\ops\\data\\group-polls.json', root)
     && isGroupPollPrivatePath('ops/data/group-polls.json.corrupt-x.bak', root) && isGroupPollPrivatePath('ops\\data\\group-poll.log', root)
+    && isGroupPollPrivatePath('ops\\data\\qq-poll-sessions\\session-id.json', root)
     && isGroupPollPrivatePath('ops\\data', root) && isGroupPollPrivatePath(root, root))
   check('私有群投票路径识别不误伤其它数据文件', !isGroupPollPrivatePath('ops\\data\\votes.json', root) && !isGroupPollPrivatePath('ops\\data\\other.txt', root) && !isGroupPollPrivatePath('config\\server.properties', root))
   check('私有群投票命令识别：直接/拆变量/通配读取', isGroupPollPrivateCommand('Get-Content D:\\mc\\server\\ops\\data\\group-polls.json')
     && isGroupPollPrivateCommand("$d='D:\\server\\ops'; Get-Content \"$d\\data\\group-p*\"")
-    && isGroupPollPrivateCommand('Get-ChildItem D:\\server\\ops\\data\\*') && isGroupPollPrivateCommand('Get-Content ops/data/votes.json'))
+    && isGroupPollPrivateCommand('Get-ChildItem D:\\server\\ops\\data\\*') && isGroupPollPrivateCommand('Get-Content ops/data/votes.json')
+    && isGroupPollPrivateCommand('Get-Content D:\\server\\ops\\data\\qq-poll-sessions\\x.json'))
   check('普通只读命令/无关文件不误拦', !isGroupPollPrivateCommand('Get-Date') && !isGroupPollPrivateCommand('Get-Content config\\server.properties')
     && !isGroupPollPrivateCommand('Get-Content D:\\mc\\server\\config\\whitelist-backup.txt'))
 }
@@ -941,6 +944,50 @@ section('可信入站身份解析（假 qqbot 会话映射 + 假 DSH session 事
   check('缺少可信 senderTag → fail-closed', noEnvelope.ok === false && noEnvelope.reason === 'missing-envelope')
   const raw = JSON.stringify([valid, priv, local, noEnvelope])
   check('身份失败/成功对象结构中都未泄露 openid 到错误提示', !valid.error && !priv.error.includes('USER_OPENID') && !local.error.includes('USER_OPENID'))
+
+  // qqbot 0.5.3 正常会话没有 model-prefs.json：由既有入站钩子写 sessionId → groupOpenid 小 JSON。
+  const hookDir = tempDir()
+  writeFileSync(join(hookDir, 'session-valid-1.json'), JSON.stringify({ at: 1, sessionId: 'session-valid-1', groupOpenid: G2 }), 'utf8')
+  const hookMap = readHookSessionGroup('session-valid-1', hookDir)
+  const hookOnly = resolveTrustedGroupPollPrincipal({
+    agent: fakeAgent('session-valid-1', [historyEnvelope]), prefsPath: join(dir, 'no-model-prefs.json'), sessionDir: hookDir,
+  })
+  check('qqbot 0.5.3：model-prefs 缺失时可由旧版入站钩子的会话映射恢复群身份', hookMap.ok && hookMap.groupOpenid === G2
+    && hookOnly.ok && hookOnly.principal.groupOpenid === G2 && hookOnly.principal.openid === 'USER_OPENID_1234')
+  const hookConflictDir = tempDir()
+  writeFileSync(join(hookConflictDir, 'session-valid-1.json'), JSON.stringify({ at: 2, sessionId: 'session-valid-1', groupOpenid: G2 }), 'utf8')
+  const conflictingMap = resolveTrustedGroupPollPrincipal({ agent: fakeAgent('session-valid-1', [historyEnvelope]), prefsPath: prefsFile, sessionDir: hookConflictDir })
+  check('两个映射来源矛盾时 fail-closed，不猜群', conflictingMap.ok === false && conflictingMap.reason === 'ambiguous-session-map')
+  writeFileSync(join(hookDir, 'session-bad.json'), '{broken', 'utf8')
+  writeFileSync(join(hookDir, 'session-mismatch.json'), JSON.stringify({ sessionId: 'another-session', groupOpenid: G2 }), 'utf8')
+  check('钩子映射损坏或 sessionId 不符时拒绝', readHookSessionGroup('session-bad', hookDir).ok === false
+    && readHookSessionGroup('session-mismatch', hookDir).ok === false && readHookSessionGroup('../escape', hookDir).ok === false)
+  const noMaps = resolveTrustedGroupPollPrincipal({ agent: fakeAgent('session-valid-1', [historyEnvelope]), prefsPath: join(dir, 'no-model-prefs.json'), sessionDir: tempDir() })
+  check('两种映射都不可用时明确报告读不到映射，不伪装成功', noMaps.ok === false && noMaps.reason === 'prefs-unavailable' && noMaps.error.includes('读不到 QQ 群的会话映射'))
+
+  const fakeInbound = [
+    "import { readFileSync } from 'node:fs'",
+    'export async function handleInbound(ctx, manager, config, logger) {',
+    '    const msg = ctx.message;',
+    "    const scope = msg.kind === 'group' ? 'group' : 'c2c';",
+    '    const peerId = scope === \'group\' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;',
+    '    const replyTarget = {',
+    '        scope,',
+    '        targetId: peerId,',
+    '        msgId: msg.messageId,',
+    '    };',
+    '    let record;',
+    '    record = await manager.getOrCreate(scope, peerId, msg.senderId, replyTarget);',
+    '}',
+    '// [mc-ops capture hook] legacy block',
+  ].join('\n')
+  const patched = patchInboundSource(fakeInbound)
+  const patchedAgain = patchInboundSource(patched.source)
+  check('入站钩子 v2 幂等注入：只加一次并记录 sessionId→groupOpenid', patched.changed && patched.source.includes(HOOK_MARKER)
+    && patched.source.includes('MC_OPS_QQ_SESSIONS_DIR') && patched.source.includes('manager.sessionKey(scope, peerId)')
+    && patched.source.includes('manager.currentSessionId') && patchedAgain.changed === false)
+  check('升级旧钩子时保留旧块并补齐 writeFileSync/appendFileSync 导入', patched.source.includes('// [mc-ops capture hook] legacy block')
+    && patched.source.includes('appendFileSync') && patched.source.includes('writeFileSync') && patched.source.includes("from 'node:fs'"))
 }
 
 section('QqApi 适配：凭据脱敏、失败返回、群 openid 不写错误')

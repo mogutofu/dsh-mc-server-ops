@@ -15,7 +15,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync, copyFileSync } fr
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-const MARKER = '[mc-ops capture hook]'
+export const HOOK_MARKER = '[mc-ops capture hook v2]'
 
 function listProfileDirs() {
   const dirs = []
@@ -40,33 +40,46 @@ function findQqbotInboundFiles() {
   return files
 }
 
-function ensureAppendFileSyncImport(source) {
+function ensureNodeFsImports(source, names) {
   const m = /import\s*\{([^}]*)\}\s*from\s*'node:fs'/m.exec(source)
   if (m) {
-    if (/\bappendFileSync\b/.test(m[1])) return source
-    const names = m[1].trimEnd()
-    return source.replace(m[0], 'import {' + names + ', appendFileSync } from \'node:fs\'')
+    const existing = m[1].split(',').map((x) => x.trim()).filter(Boolean)
+    let changed = false
+    for (const name of names) {
+      if (!existing.includes(name)) { existing.push(name); changed = true }
+    }
+    if (!changed) return source
+    return source.replace(m[0], 'import { ' + existing.join(', ') + ' } from \'node:fs\'')
   }
   // 没有 node:fs 具名导入：在第一条 import 后补一行
   const first = /^import[^\n]*\n/m.exec(source)
   if (!first) return source
-  return source.slice(0, first.index + first[0].length) + 'import { appendFileSync } from \'node:fs\'\n' + source.slice(first.index + first[0].length)
+  return source.slice(0, first.index + first[0].length) + 'import { ' + names.join(', ') + ' } from \'node:fs\'\n' + source.slice(first.index + first[0].length)
 }
 
-function patchSource(source) {
-  if (source.includes(MARKER)) return { changed: false, source, reason: 'already-patched' }
+/**
+ * 幂等升级入口：旧 `[mc-ops capture hook]` 版本没有会话映射，新版本在
+ * `replyTarget` 后追加 v2 块（保留旧块，避免破坏旧版已经存在的抓取/诊断代码）。
+ */
+export function patchInboundSource(source) {
+  if (source.includes(HOOK_MARKER)) return { changed: false, source, reason: 'already-patched' }
   const anchor = source.indexOf('const replyTarget = {')
   if (anchor === -1) return { changed: false, source, reason: 'anchor-not-found' }
   const end = source.indexOf('};', anchor)
   if (end === -1) return { changed: false, source, reason: 'anchor-end-not-found' }
-  let next = ensureAppendFileSyncImport(source)
+  let next = ensureNodeFsImports(source, ['appendFileSync', 'writeFileSync'])
   const insertAt = next.indexOf('};', next.indexOf('const replyTarget = {')) + 2
   const block = [
     '',
-    '    // ' + MARKER + ' 记录群/用户 openid，供群服互通自动发现目标群（dsh-mc-server-ops 写入，可删）',
+    '    // ' + HOOK_MARKER + ' 记录群 openid 与会话映射（dsh-mc-server-ops 写入，可删；保留旧块升级安全）',
     '    try {',
     '        const hookFile = process.env.MC_OPS_QQ_KEYS_FILE;',
     '        if (hookFile) appendFileSync(hookFile, new Date().toISOString() + \' \' + scope + \' \' + peerId + \'\\n\');',
+    '        const sessionDir = process.env.MC_OPS_QQ_SESSIONS_DIR;',
+    '        if (sessionDir && scope === \'group\' && manager && typeof manager.sessionKey === \'function\' && typeof manager.currentSessionId === \'function\') {',
+    '            const sid = String(manager.currentSessionId(manager.sessionKey(scope, peerId)) || \'\');',
+    '            if (sid) writeFileSync(sessionDir + \'/\' + sid.replace(/[^A-Za-z0-9._-]/g, \'_\') + \'.json\', JSON.stringify({ at: Date.now(), sessionId: sid, groupOpenid: peerId }));',
+    '        }',
     '    } catch { }',
     '',
   ].join('\n')
@@ -89,7 +102,7 @@ export function ensureQqbotInboundHook(options = {}) {
   for (const file of files) {
     try {
       const source = readFileSync(file, 'utf8')
-      const patched = patchSource(source)
+      const patched = patchInboundSource(source)
       if (!patched.changed) {
         log('qqbot 抓取钩子已存在：' + file)
         continue

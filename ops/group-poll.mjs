@@ -199,13 +199,16 @@ export function isGroupPollPrivatePath(target, serverDir) {
   const raw = String(target == null ? '' : target).trim()
   if (!raw) return false
   const normalizedRaw = norm(raw)
-  if (/group-polls\.json|group-poll\.log/i.test(normalizedRaw)) return true
+  if (/group-polls\.json|group-poll\.log|qq-poll-sessions/i.test(normalizedRaw)) return true
   if (!serverDir) return false
   let full
   try { full = norm(resolve(String(serverDir), raw)).replace(/\\+$/, '') } catch { return false }
   if (!full) return false
-  const privateFile = norm(join(String(serverDir), 'ops', 'data', 'group-polls.json'))
-  return privateFile === full || privateFile.startsWith(full + '\\')
+  const privatePaths = [
+    norm(join(String(serverDir), 'ops', 'data', 'group-polls.json')),
+    norm(join(String(serverDir), 'ops', 'data', 'qq-poll-sessions')),
+  ]
+  return privatePaths.some((privatePath) => privatePath === full || privatePath.startsWith(full + '\\'))
 }
 
 /**
@@ -215,9 +218,8 @@ export function isGroupPollPrivatePath(target, serverDir) {
 export function isGroupPollPrivateCommand(command) {
   const cmd = String(command == null ? '' : command).toLowerCase().replace(/\//g, '\\')
   if (!cmd) return false
-  if (/group-polls?\.json|group-poll\.log/.test(cmd)) return true
+  if (/group-polls?\.json|group-poll\.log|qq-poll-sessions|qq-keys\.txt/.test(cmd)) return true
   const reads = /\b(?:get-content|gc|cat|type|more|get-childitem|gci|dir|ls|tree|findstr|select-string|sls|grep|rg|import-csv|convertfrom-json)\b/.test(cmd)
-  if (reads && /group-p/.test(cmd)) return true
   const hasOps = /(^|[^a-z0-9])ops([^a-z0-9]|$)/.test(cmd)
   const hasData = /(^|[^a-z0-9])data([^a-z0-9]|$)/.test(cmd)
   if (hasOps && hasData && (reads || /[*?]/.test(cmd))) return true

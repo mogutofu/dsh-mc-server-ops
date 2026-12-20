@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.1 — 2026-12-20
+
+- fix: 兼容 **qqbot 0.5.3** 的群会话身份映射。0.5.3 的 session ID 是 `SHA-256("qqbot:<appId>:<scope>:<peerId>")` 确定性派生，正常会话不会生成 `~/.dsh-qqbot/model-prefs.json`，导致 0.8.0 在另一台 qqbot 0.5.3 机器上稳定报「读不到 QQ 群的会话映射」。0.8.1 在原有可逆、带备份、幂等标记的 qqbot 0.5.3 `dist/transport/inbound.js` 抓取钩子里升级 v2：继续写 `qq-keys.txt`，同时把 `sessionId → groupOpenid` 写入 `<server.dir>/ops/data/qq-poll-sessions/<sessionId>.json`；不改 profile 的 `node_modules` 源文件（仍使用既有 `.bak` 备份/可删标记方案）。旧钩子块保留并与 v2 块共存；新版本 qqbot 0.5.5 仍走只读 `model-prefs.json`。
+- fix: 身份解析同时读取 `qq-poll-sessions` 钩子映射和 `model-prefs.json`，二者任一可用即可解析；同时命中但指向不同群、文件损坏或 sessionId 不符时 fail-closed。`ops/data/qq-poll-sessions` 也纳入私有状态读取保护目录；修正私有命令识别的过宽匹配，避免拦截普通源码检查命令。
+- test: `test/group-poll.mjs` 增至 303 条断言，新增 qqbot 0.5.3 无 `model-prefs.json` 时从钩子映射解析、冲突/损坏/缺失 fail-closed、v2 钩子幂等升级与导入补齐等覆盖；`npm run check` / `npm test` 通过。
+- docs: README 更新 0.8.1 版本、qqbot 0.5.3/0.5.5 两条会话映射路径、现场诊断结论与未验证项。
+
 ## 0.8.0 — 2026-12-20
 
 - feat: 新增完全独立的「QQ 群意见投票」(`group_poll` 工具 + `ops/data/group-polls.json` + `groupPoll.*` 配置)：一个投票 2–12 个候选，可取普通单选，也可由发起人显式开启每人最多选 K 项（K 默认上限 5）；支持匿名汇总（默认）或公开投票人、参与门槛、说明、每人每天发起限流、同群并行额度。

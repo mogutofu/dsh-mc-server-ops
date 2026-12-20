@@ -1170,8 +1170,13 @@ export function apply(ctx, config) {
   // bridge 发现配置里没有群时会自动采用（来源：captured）。首次装插件不需要手填 openid，
   // 群友在群里 @ 一次机器人即可。钩子写失败不影响任何功能，退回手动配置。
   process.env.MC_OPS_QQ_KEYS_FILE = join(opsDir, 'data', 'qq-keys.txt')
+  // qqbot 0.5.3 正常会话不写 model-prefs.json（sessionId 是 sessionKey 的确定性哈希），
+  // 同一钩子顺手把 sessionId → groupOpenid 落成小 JSON，供群投票身份解析使用。
+  const QQ_POLL_SESSIONS_DIR = join(opsDir, 'data', 'qq-poll-sessions')
+  process.env.MC_OPS_QQ_SESSIONS_DIR = QQ_POLL_SESSIONS_DIR
   try {
     mkdirSync(join(opsDir, 'data'), { recursive: true })
+    mkdirSync(QQ_POLL_SESSIONS_DIR, { recursive: true })
     ensureQqbotInboundHook({
       log: (m) => {
         try {
@@ -2281,7 +2286,7 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       try {
         // 身份只信 DSH 当前 QQ 会话的可信入站消息 + qqbot 会话映射；绝不读 args 里的 actor/openid。
-        const trusted = resolveTrustedGroupPollPrincipal({ agent: exec && exec.agent })
+        const trusted = resolveTrustedGroupPollPrincipal({ agent: exec && exec.agent, sessionDir: QQ_POLL_SESSIONS_DIR })
         if (!trusted.ok) return { ok: false, text: trusted.error || '无法确认你的 QQ 群身份，这次没有处理任何群投票。' }
         const a = args && typeof args === 'object' ? args : {}
         const action = String(a.action || '')
