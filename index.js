@@ -1080,11 +1080,46 @@ function runCommand(file, args, timeoutMs) {
  * 执行更新：先 npm，失败再 GitHub 的 tag tarball。
  * 本机是 link: 安装（开发模式）时不动，避免把链接换掉。
  */
-async function performUpdate(targetVersion) {
+// 更新进度：POST 仍在原请求里等待完成；客户端带一个随机 progressId，
+// 一边等待 POST 一边轮询 GET /mc-ops/update?job=... 获取阶段进度。
+const updateJobs = new Map()
+const UPDATE_JOB_TTL_MS = 30 * 60 * 1000
+const UPDATE_JOB_ID_RE = /^[A-Za-z0-9_-]{8,80}$/
+function setUpdateJob(id, patch) {
+  if (!id || !UPDATE_JOB_ID_RE.test(id)) return
+  const now = Date.now()
+  for (const [key, job] of updateJobs) {
+    if (now - (job.updatedAt || job.createdAt || 0) > UPDATE_JOB_TTL_MS) updateJobs.delete(key)
+  }
+  if (!updateJobs.has(id)) {
+    while (updateJobs.size >= 20) updateJobs.delete(updateJobs.keys().next().value)
+  }
+  const prev = updateJobs.get(id) || { id, createdAt: now }
+  updateJobs.set(id, Object.assign({}, prev, patch, { updatedAt: now }))
+}
+function getUpdateJob(id) {
+  if (!id || !UPDATE_JOB_ID_RE.test(id)) return null
+  const job = updateJobs.get(id)
+  if (!job) return null
+  if (Date.now() - (job.updatedAt || job.createdAt || 0) > UPDATE_JOB_TTL_MS) {
+    updateJobs.delete(id)
+    return null
+  }
+  return job
+}
+
+async function performUpdate(targetVersion, onProgress) {
+  const report = (percent, message) => {
+    if (typeof onProgress === 'function') {
+      try { onProgress(Math.max(0, Math.min(100, Number(percent) || 0)), String(message || '')) } catch { }
+    }
+  }
+  report(4, '正在检查更新条件…')
   const version = String(targetVersion || '').trim()
   if (!version) return { ok: false, text: '没有可用的版本号，请先点「检查更新」。' }
   const profile = findProfileDir()
   if (!profile) return { ok: false, text: '找不到安装目录，请手动更新。' }
+  report(10, '正在确认安装位置…')
   try {
     const target = join(profile.dir, 'node_modules', PKG_NAME)
     if (existsSync(target) && lstatSync(target).isSymbolicLink()) {
@@ -1101,15 +1136,21 @@ async function performUpdate(targetVersion) {
   if (!cli && !pnpm) return { ok: false, text: '找不到 DSH 自带的包管理器，请手动更新。' }
 
   let lastError = ''
-  for (const attempt of attempts) {
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i]
+    if (i === 0) report(20, '正在从 npm 下载并安装 v' + version + '（期间可能需要几十秒）…')
+    else report(55, 'npm 方式失败，正在改试 GitHub 下载 v' + version + '…')
     const result = cli
       ? await runCommand(cli, ['plugin', '--profile', profile.name, 'add', attempt.spec], 240000)
       : await runCommand(process.execPath, ['--expose-internals', pnpm, 'add', attempt.spec, '--dir', profile.dir], 240000)
     if (result.ok) {
+      report(92, '下载完成，正在收尾…')
       return { ok: true, text: '已更新到 ' + version + '（来源 ' + attempt.label + '），重启 DSH 生效。' }
     }
     lastError = attempt.label + ': ' + String(result.text || '').replace(/\s+/g, ' ').slice(0, 160)
+    if (i === 0) report(48, 'npm 方式失败，准备改试 GitHub…')
   }
+  report(100, '更新失败，准备返回错误信息…')
   return { ok: false, text: '下载失败，请手动更新。（' + lastError + '）' }
 }
 
@@ -1123,6 +1164,13 @@ async function handleUpdateRoute(req, res) {
     } catch { }
   }
   if (String(req.headers['x-mc-ops-client'] || '') !== '1') return send(403, { error: '只接受来自设置面板的请求' })
+  let requestUrl
+  try { requestUrl = new URL(String(req.url || ''), 'http://localhost') } catch { requestUrl = new URL('http://localhost') }
+  const progressId = requestUrl.searchParams.get('job') || ''
+  if (req.method === 'GET' && progressId) {
+    const job = getUpdateJob(progressId)
+    return send(200, job ? Object.assign({ found: true }, job) : { found: false })
+  }
   if (req.method === 'GET') {
     try { return send(200, await checkLatestVersion()) }
     catch (error) { return send(500, { error: String(error && error.message ? error.message : error) }) }
@@ -1130,7 +1178,17 @@ async function handleUpdateRoute(req, res) {
   if (req.method !== 'POST') return send(405, { error: '只支持 GET / POST' })
   const body = await readJsonBody(req)
   if (!body) return send(400, { error: '请求体不是合法 JSON' })
-  const result = await performUpdate(body.version)
+  const jobId = typeof body.progressId === 'string' && UPDATE_JOB_ID_RE.test(body.progressId) ? body.progressId : ''
+  if (jobId) setUpdateJob(jobId, { percent: 3, message: '准备更新…', done: false, ok: false })
+  let result
+  try {
+    result = await performUpdate(body.version, (percent, message) => {
+      if (jobId) setUpdateJob(jobId, { percent, message, done: false, ok: false })
+    })
+  } catch (error) {
+    result = { ok: false, text: '更新时出错：' + String(error && error.message ? error.message : error).slice(0, 200) }
+  }
+  if (jobId) setUpdateJob(jobId, { percent: 100, message: result.text, done: true, ok: result.ok === true })
   return send(result.ok ? 200 : 500, result)
 }
 

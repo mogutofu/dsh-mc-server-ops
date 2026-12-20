@@ -107,7 +107,7 @@ window.__ModuleLoader__.load({
 			const [owners, setOwners] = react.useState([])
 			const [bridgeState, setBridgeState] = react.useState(null)
 			const [newOwner, setNewOwner] = react.useState("")
-			const [upd, setUpd] = react.useState({ checking: true, info: null, busy: false, msg: "" })
+			const [upd, setUpd] = react.useState({ checking: true, info: null, busy: false, msg: "", progress: 0, phase: "", updateOk: false })
 			const [whitelistState, setWhitelistState] = react.useState(null)
 
 			react.useEffect(() => {
@@ -121,7 +121,7 @@ window.__ModuleLoader__.load({
 
 			// 强制开启的更新检查：面板一打开就问一次 npm（失败再问 GitHub）
 			async function checkUpdate(manual) {
-				setUpd((prev) => Object.assign({}, prev, { checking: true, msg: manual ? "" : prev.msg }))
+				setUpd((prev) => Object.assign({}, prev, { checking: true, progress: 0, phase: "", updateOk: false, msg: manual ? "" : prev.msg }))
 				try {
 					const res = await fetch(UPDATE_ENDPOINT, { cache: "no-store", headers: { "x-mc-ops-client": "1" } })
 					const data = await res.json()
@@ -130,6 +130,9 @@ window.__ModuleLoader__.load({
 						checking: false,
 						info: data,
 						busy: false,
+						progress: 0,
+						phase: "",
+						updateOk: false,
 						msg: manual
 							? (data.hasUpdate
 								? "发现新版本 v" + data.latest + "（当前 " + data.current + "）"
@@ -137,24 +140,64 @@ window.__ModuleLoader__.load({
 							: "",
 					})
 				} catch (err) {
-					setUpd({ checking: false, info: null, busy: false, msg: "检查更新失败：" + String(err && err.message ? err.message : err) })
+					setUpd({ checking: false, info: null, busy: false, progress: 0, phase: "", updateOk: false, msg: "检查更新失败：" + String(err && err.message ? err.message : err) })
 				}
 			}
 
 			async function doUpdate() {
 				const info = upd.info
 				if (!info || !info.latest) return
-				setUpd((prev) => Object.assign({}, prev, { busy: true, msg: "正在下载 v" + info.latest + " …" }))
+				const jobId = (typeof crypto !== "undefined" && crypto.randomUUID)
+					? crypto.randomUUID()
+					: ("upd-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10))
+				let stopped = false
+				let pollTimer = null
+				const pollProgress = async () => {
+					if (stopped) return
+					try {
+						const res = await fetch(UPDATE_ENDPOINT + "?job=" + encodeURIComponent(jobId), {
+							cache: "no-store",
+							headers: { "x-mc-ops-client": "1" },
+						})
+						if (res.ok) {
+							const data = await res.json()
+							if (!stopped && data && data.found && !data.done) {
+								setUpd((prev) => {
+									if (!prev.busy) return prev
+									const nextPct = Number.isFinite(Number(data.percent)) ? Number(data.percent) : prev.progress
+									return Object.assign({}, prev, {
+										progress: Math.max(prev.progress || 0, Math.min(100, nextPct)),
+										phase: String(data.message || prev.phase || ("正在更新到 v" + info.latest + "…")),
+									})
+								})
+							}
+						}
+					} catch (err) { /* 进度轮询失败不打断正在进行的更新 */ }
+					if (!stopped) pollTimer = setTimeout(() => { void pollProgress() }, 400)
+				}
+				setUpd((prev) => Object.assign({}, prev, { busy: true, msg: "", progress: 3, phase: "准备更新到 v" + info.latest + "…", updateOk: false }))
+				pollTimer = setTimeout(() => { void pollProgress() }, 250)
 				try {
 					const res = await fetch(UPDATE_ENDPOINT, {
 						method: "POST",
 						headers: { "content-type": "application/json", "x-mc-ops-client": "1" },
-						body: JSON.stringify({ version: info.latest }),
+						body: JSON.stringify({ version: info.latest, progressId: jobId }),
 					})
-					const data = await res.json()
-					setUpd((prev) => Object.assign({}, prev, { busy: false, msg: data.text || (res.ok ? "已更新" : "更新失败，请手动更新。") }))
+					let data = {}
+					try { data = await res.json() } catch (err) { data = {} }
+					const ok = res.ok && data.ok !== false
+					setUpd((prev) => Object.assign({}, prev, {
+						busy: false,
+						progress: 100,
+						phase: ok ? "更新完成，重启 DSH 生效" : "更新失败",
+						updateOk: ok,
+						msg: data.text || (ok ? "已更新" : "更新失败，请手动更新。"),
+					}))
 				} catch (err) {
-					setUpd((prev) => Object.assign({}, prev, { busy: false, msg: "下载失败，请手动更新。" }))
+					setUpd((prev) => Object.assign({}, prev, { busy: false, progress: 100, phase: "更新失败", updateOk: false, msg: "下载失败，请手动更新。" }))
+				} finally {
+					stopped = true
+					if (pollTimer) clearTimeout(pollTimer)
 				}
 			}
 
@@ -378,6 +421,31 @@ window.__ModuleLoader__.load({
 					status.error ? h("span", { style: Object.assign({}, statusStyle, { color: "#d9534f" }) }, status.error) : null)
 			}
 
+			const progressPct = Math.max(0, Math.min(100, Number.isFinite(Number(upd.progress)) ? Number(upd.progress) : 0))
+			const progressColor = upd.busy ? "#2f7de1" : (upd.updateOk ? "#3c9a5f" : "#d9534f")
+			const progressView = (upd.busy || progressPct > 0)
+				? h("div", { style: { flex: "1 1 260px", minWidth: 220, maxWidth: 480, display: "flex", flexDirection: "column", gap: 4 } },
+					h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 11, opacity: 0.8 } },
+						h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+							upd.phase || (upd.busy ? "更新中…" : "")),
+						h("span", { style: { flex: "0 0 auto", fontVariantNumeric: "tabular-nums" } }, Math.round(progressPct) + "%")),
+					h("div", {
+						role: "progressbar",
+						"aria-label": "更新进度",
+						"aria-valuemin": 0,
+						"aria-valuemax": 100,
+						"aria-valuenow": Math.round(progressPct),
+						style: { width: "100%", height: 8, borderRadius: 999, background: "rgba(127,127,127,0.22)", overflow: "hidden" },
+					},
+						h("div", { style: {
+							width: progressPct + "%",
+							height: "100%",
+							borderRadius: 999,
+							background: progressColor,
+							transition: "width 300ms ease, background 200ms ease",
+						} })))
+				: null
+
 			const updateRow = h("div", {
 				style: {
 					display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap",
@@ -394,6 +462,7 @@ window.__ModuleLoader__.load({
 							onClick: () => void doUpdate(),
 						}, upd.busy ? "更新中…" : ("新版本 v" + upd.info.latest))
 						: h("span", { style: hintStyle }, "当前版本号为 " + ((upd.info && upd.info.current) || "?")),
+				progressView,
 				h("button", {
 					type: "button",
 					style: Object.assign({}, buttonStyle, { padding: "3px 10px", fontSize: 12 }),
