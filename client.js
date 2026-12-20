@@ -37,8 +37,12 @@ window.__ModuleLoader__.load({
 			return h("input", { style: inputStyle, value: value == null ? "" : String(value), placeholder: placeholder || "", onChange: (e) => onChange(e.target.value) })
 		}
 
-		function NumberInput({ value, onChange }) {
-			return h("input", { style: inputStyle, type: "number", value: value == null ? "" : String(value), onChange: (e) => onChange(e.target.value === "" ? "" : Number(e.target.value)) })
+		function NumberInput({ value, onChange, min, max, step }) {
+			return h("input", {
+				style: inputStyle, type: "number", value: value == null ? "" : String(value),
+				min, max, step: step == null ? 1 : step,
+				onChange: (e) => onChange(e.target.value === "" ? "" : Number(e.target.value)),
+			})
 		}
 
 		function Toggle({ value, onChange, label }) {
@@ -63,6 +67,38 @@ window.__ModuleLoader__.load({
 			if (c.gapMs != null) parts.push("最近间隔 " + secs(c.gapMs))
 			parts.push("在线 " + (c.players || 0) + " 人")
 			return parts.join(" · ")
+		}
+
+		function validateGroupPollForm(g) {
+			if (!g || typeof g !== "object") return "群投票配置读取失败，请点「重新读取」。"
+			const int = (value, label, min, max) => {
+				if (!Number.isInteger(value) || value < min || value > max) return label + "要是 " + min + "–" + max + " 的整数。"
+				return ""
+			}
+			const checks = [
+				[g.defaultDurationMinutes, "默认有效期", 1, 43200, "分钟"],
+				[g.minDurationSeconds, "最短有效期", 5, 86400, "秒"],
+				[g.maxDurationDays, "最长有效期", 1, 30, "天"],
+				[g.maxOptions, "最多选项数", 2, 12, "项"],
+				[g.optionMaxChars, "选项最大字数", 10, 80, "字"],
+				[g.maxSelectable, "多选最多可选", 1, 12, "项"],
+				[g.maxActivePerGroup, "同群最多同时进行", 1, 20, "个"],
+				[g.maxCreatePerMemberPerDay, "每人每日最多发起", 1, 1000, "次"],
+				[g.descriptionMaxChars, "说明最大字数", 20, 1000, "字"],
+				[g.historyMaxPerGroup, "每群历史保留条数", 10, 1000, "个"],
+				[g.historyRetentionDays, "历史保留天数", 1, 3650, "天"],
+				[g.confirmTimeoutSeconds, "预览确认有效时间", 30, 3600, "秒"],
+				[g.maxSendPerMinute, "每分钟终局公告上限", 1, 20, "条"],
+				[g.maxSendPerDay, "每天终局公告上限", 1, 1000, "条"],
+			]
+			for (const [value, label, min, max, unit] of checks) {
+				const error = int(value, label, min, max)
+				if (error) return error + "（单位：" + unit + "）"
+			}
+			if (g.maxSelectable > g.maxOptions) return "多选最多可选不能超过最多选项数（当前 " + g.maxOptions + " 项）。"
+			if (g.defaultDurationMinutes > g.maxDurationDays * 24 * 60) return "默认有效期不能超过最长有效期（当前 " + g.maxDurationDays + " 天）。"
+			if (g.defaultDurationMinutes * 60 < g.minDurationSeconds) return "默认有效期不能短于最短有效期（当前 " + g.minDurationSeconds + " 秒）。"
+			return ""
 		}
 
 		function ConfigPanel() {
@@ -206,6 +242,25 @@ window.__ModuleLoader__.load({
 							timeoutSeconds: (v.time || {}).timeoutSeconds ?? 60,
 							cooldownSeconds: (v.time || {}).cooldownSeconds ?? 60,
 						},
+						groupPoll: {
+							enabled: (v.groupPoll || {}).enabled !== false,
+							allowMemberCreate: (v.groupPoll || {}).allowMemberCreate !== false,
+							defaultDurationMinutes: (v.groupPoll || {}).defaultDurationMinutes ?? 1440,
+							minDurationSeconds: (v.groupPoll || {}).minDurationSeconds ?? 30,
+							maxDurationDays: (v.groupPoll || {}).maxDurationDays ?? 7,
+							maxOptions: (v.groupPoll || {}).maxOptions ?? 12,
+							optionMaxChars: (v.groupPoll || {}).optionMaxChars ?? 40,
+							maxSelectable: (v.groupPoll || {}).maxSelectable ?? 5,
+							defaultAnonymous: (v.groupPoll || {}).defaultAnonymous !== false,
+							maxActivePerGroup: (v.groupPoll || {}).maxActivePerGroup ?? 1,
+							maxCreatePerMemberPerDay: (v.groupPoll || {}).maxCreatePerMemberPerDay ?? 5,
+							descriptionMaxChars: (v.groupPoll || {}).descriptionMaxChars ?? 200,
+							historyMaxPerGroup: (v.groupPoll || {}).historyMaxPerGroup ?? 100,
+							historyRetentionDays: (v.groupPoll || {}).historyRetentionDays ?? 90,
+							confirmTimeoutSeconds: (v.groupPoll || {}).confirmTimeoutSeconds ?? 300,
+							maxSendPerMinute: (v.groupPoll || {}).maxSendPerMinute ?? 2,
+							maxSendPerDay: (v.groupPoll || {}).maxSendPerDay ?? 100,
+						},
 						ai: {
 							enabled: (v.ai || {}).enabled !== false,
 							port: (v.ai || {}).port ?? 8765,
@@ -264,9 +319,17 @@ window.__ModuleLoader__.load({
 			function patchTime(key, value) {
 				setForm((prev) => (prev ? Object.assign({}, prev, { time: Object.assign({}, prev.time, { [key]: value }) }) : prev))
 			}
+			function patchGroupPoll(key, value) {
+				setForm((prev) => (prev ? Object.assign({}, prev, { groupPoll: Object.assign({}, prev.groupPoll, { [key]: value }) }) : prev))
+			}
 
 			async function save() {
 				if (!form) return
+				const groupPollError = validateGroupPollForm(form.groupPoll)
+				if (groupPollError) {
+					setStatus({ loading: false, error: groupPollError, saved: "", saving: false })
+					return
+				}
 				setStatus(Object.assign({}, status, { saving: true, error: "", saved: "" }))
 				try {
 					const res = await fetch(ENDPOINT, {
@@ -484,6 +547,43 @@ window.__ModuleLoader__.load({
 						h(NumberInput, { value: form.time.timeoutSeconds, onChange: (x) => patchTime("timeoutSeconds", x) })),
 					h(Field, { label: "发起冷却（秒）", hint: "同一玩家两次发起的最小间隔，默认 60 秒，0 = 不限" },
 						h(NumberInput, { value: form.time.cooldownSeconds, onChange: (x) => patchTime("cooldownSeconds", x) })),
+				),
+				h("div", null,
+					h("div", { style: titleStyle }, "QQ 群意见投票"),
+					h("div", { style: hintStyle }, "独立于「权限放行投票」和游戏内天气/时间投票，只做群意见汇总，不会自动放权、执行命令或修改服务器。默认不公开投票人、每人单选、单群同时 1 个投票；保存后立即生效。"),
+				),
+				h("div", { style: groupStyle },
+					h(Toggle, { label: "启用群意见投票（默认开启）", value: form.groupPoll.enabled, onChange: (x) => patchGroupPoll("enabled", x) }),
+					h(Toggle, { label: "允许普通群成员发起（默认开启；关闭后仅服主可发起）", value: form.groupPoll.allowMemberCreate, onChange: (x) => patchGroupPoll("allowMemberCreate", x) }),
+					h(Toggle, { label: "未明确说明时默认不公开投票人（推荐开启）", value: form.groupPoll.defaultAnonymous, onChange: (x) => patchGroupPoll("defaultAnonymous", x) }),
+					h(Field, { label: "默认有效期（分钟）", hint: "发起时没写截止时间使用；默认 1440（24 小时），范围 1–43200，不能超过最长有效期" },
+						h(NumberInput, { value: form.groupPoll.defaultDurationMinutes, min: 1, max: 43200, onChange: (x) => patchGroupPoll("defaultDurationMinutes", x) })),
+					h(Field, { label: "最短有效期（秒）", hint: "默认 30 秒，范围 5–86400" },
+						h(NumberInput, { value: form.groupPoll.minDurationSeconds, min: 5, max: 86400, onChange: (x) => patchGroupPoll("minDurationSeconds", x) })),
+					h(Field, { label: "最长有效期（天）", hint: "默认 7 天，范围 1–30；延期后从创建算起也不能超过这个上限" },
+						h(NumberInput, { value: form.groupPoll.maxDurationDays, min: 1, max: 30, onChange: (x) => patchGroupPoll("maxDurationDays", x) })),
+					h(Field, { label: "最多选项数", hint: "默认 12 项，范围 2–12" },
+						h(NumberInput, { value: form.groupPoll.maxOptions, min: 2, max: 12, onChange: (x) => patchGroupPoll("maxOptions", x) })),
+					h(Field, { label: "每个选项最多字数", hint: "默认 40 字，范围 10–80" },
+						h(NumberInput, { value: form.groupPoll.optionMaxChars, min: 10, max: 80, onChange: (x) => patchGroupPoll("optionMaxChars", x) })),
+					h(Field, { label: "限定多选时每人最多选几项", hint: "默认 5 项，范围 1–12，且不能超过最多选项数；单选始终只能选 1 项" },
+						h(NumberInput, { value: form.groupPoll.maxSelectable, min: 1, max: 12, onChange: (x) => patchGroupPoll("maxSelectable", x) })),
+					h(Field, { label: "同群最多同时进行几个投票", hint: "默认 1 个，范围 1–20；大于 1 后投/改/撤/结果/结束等命令都必须带投票编号" },
+						h(NumberInput, { value: form.groupPoll.maxActivePerGroup, min: 1, max: 20, onChange: (x) => patchGroupPoll("maxActivePerGroup", x) })),
+					h(Field, { label: "每人每天最多发起次数", hint: "按主机本地自然日；默认 5 次，范围 1–1000" },
+						h(NumberInput, { value: form.groupPoll.maxCreatePerMemberPerDay, min: 1, max: 1000, onChange: (x) => patchGroupPoll("maxCreatePerMemberPerDay", x) })),
+					h(Field, { label: "投票说明最多字数", hint: "默认 200 字，范围 20–1000" },
+						h(NumberInput, { value: form.groupPoll.descriptionMaxChars, min: 20, max: 1000, onChange: (x) => patchGroupPoll("descriptionMaxChars", x) })),
+					h(Field, { label: "每群保留已结束/取消投票数", hint: "默认最近 100 个，范围 10–1000；进行中的投票永不裁剪" },
+						h(NumberInput, { value: form.groupPoll.historyMaxPerGroup, min: 10, max: 1000, onChange: (x) => patchGroupPoll("historyMaxPerGroup", x) })),
+					h(Field, { label: "已结束/取消历史保留天数", hint: "默认 90 天，范围 1–3650；超过条数或天数的旧记录会被裁剪" },
+						h(NumberInput, { value: form.groupPoll.historyRetentionDays, min: 1, max: 3650, onChange: (x) => patchGroupPoll("historyRetentionDays", x) })),
+					h(Field, { label: "需要确认的预览有效时间（秒）", hint: "默认 300 秒，范围 30–3600；过期后需重新发起" },
+						h(NumberInput, { value: form.groupPoll.confirmTimeoutSeconds, min: 30, max: 3600, onChange: (x) => patchGroupPoll("confirmTimeoutSeconds", x) })),
+					h(Field, { label: "每群每分钟终局公告上限", hint: "只用于到点自动结算的主动公告；默认 2 条，范围 1–20（给群服互通留余量，官方约 20）" },
+						h(NumberInput, { value: form.groupPoll.maxSendPerMinute, min: 1, max: 20, onChange: (x) => patchGroupPoll("maxSendPerMinute", x) })),
+					h(Field, { label: "每群每天终局公告上限", hint: "默认 100 条，范围 1–1000（给群服互通默认 900 留余量；官方约 1000）" },
+						h(NumberInput, { value: form.groupPoll.maxSendPerDay, min: 1, max: 1000, onChange: (x) => patchGroupPoll("maxSendPerDay", x) })),
 				),
 				h("div", null,
 					h("div", { style: titleStyle }, "游戏内 AI（/ai）"),

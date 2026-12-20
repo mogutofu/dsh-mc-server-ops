@@ -10,6 +10,19 @@ import { createAdapter } from './ops/adapters/index.mjs'
 import { createBridge, writeBridgeState, QqApi, createLogTail } from './ops/qq-bridge.mjs'
 import { ensureQqbotInboundHook } from './ops/qqbot-hook.mjs'
 import {
+  GroupPollService,
+  GROUP_POLL_FILE_NAME,
+  DEFAULT_GROUP_POLL_CONFIG,
+  normalizeGroupPollConfig,
+  validateGroupPollConfigInput,
+  isGroupPollPrivatePath,
+  isGroupPollPrivateCommand,
+} from './ops/group-poll.mjs'
+import {
+  resolveTrustedGroupPollPrincipal,
+  createQqPollOutboxSender,
+} from './ops/group-poll-qq.mjs'
+import {
   EXCHANGE_AGENT_TASKS,
   buildExchangeRetryPrompt,
   buildExchangeUserPrompt,
@@ -499,6 +512,16 @@ const DESCRIPTION = [
   '私聊没有该标记时请让对方到群里操作。权限由脚本按 owners.json 校验，玩家传服主 ID 也会被识别行为日志记录。',
 ].join('\n')
 
+const GROUP_POLL_TOOL_DESCRIPTION = [
+  'QQ 群意见投票（独立工具，只做群意见汇总；不会放权、执行命令、改白名单或操作服务器）。',
+  '只在当前 QQ 群会话里代表发送者本人操作。群 openid、发送者 openid、昵称由插件从可信入站上下文和会话映射读取；参数里没有也不许填写别人的身份。发起人不自动投票，谁都不能替别人投。',
+  '何时使用：群友明确要发起群意见投票（不是 mc_server 的权限放行投票，也不是游戏内天气/时间投票），或者要投/改票/撤票/看结果/结束/取消/延期一个群投票。普通聊天里“投 2 个钻石”“选个时间”不要调用。',
+  'action=command：用户发来严格短命令时原样传 text，不要改写；插件会以可信入站正文核对，不能靠改 text 冒充命令或确认。支持：发起投票：标题｜选项1｜选项2｜…｜设置：每人最多选 2 项；公开投票人；至少 4 人参与；截止 2026-12-21 18:00；投 2；投 1、3；投 #3 2；改票 2；撤票；投票结果；看票；结束投票；取消投票；延期 30 分钟；确认发布。',
+  'action=create：把自然语言发起请求整理成 title/options/description/deadlineText/maxSelectable/anonymous/minVoters。用户没明确的字段不要猜，省略即可，插件会按默认值生成预览；时间含糊、选项有歧义/重复/太少时先追问，别调用工具。若返回“预览”，必须把 text 展示给用户并等本人明确回复；下一步 action=confirm 发确认。插件返回的 text 是群的可见回复（投票卡、预览、回执、最终结果），请原样转达，不要自己算票、改截止或重复发送同一张卡。',
+  'action=vote/withdraw/result/end/cancel/extend：自然语言投票等由你解析成 pollId/choices/extendText 后调用。默认只能有一个进行中投票时可省略 pollId；允许并行或有多个候选时必须带编号，不要猜“投 2”属于哪个投票。end/cancel/extend 只有发起人和服主能成功。',
+  '工具返回 ok:false 时绝不能声称发起/投票/结束成功；按 text 友好说明。text 为空表示静默（普通聊天或没有活跃投票的短投票命令），不要回复群投票提示。短命令目前也要 @小铜 触发并经过模型转交；不要用 mc_server 的 vote-* 动作处理群投票。',
+].join('\n')
+
 // ── /mc-ai 附件（配套 mod 1.1.0）──
 // mod 一次请求最多带 1 个附件；图片只接受这几种 mediaType，大小都按解码后的原始字节算。
 const MC_AI_MAX_ATTACHMENTS = 1
@@ -805,6 +828,43 @@ export const Config = Schema.object({
     cooldownSeconds: Schema.number().min(0).max(86400).default(60)
       .description('同一玩家两次发起的最小间隔（秒，默认 60，0 = 不限）'),
   }).description('游戏内时间投票（插件自己实现）'),
+
+  groupPoll: Schema.object({
+    enabled: Schema.boolean().default(true)
+      .description('启用 QQ 群意见投票。独立功能，只做群意见汇总，不自动放权、执行命令或操作服务器'),
+    allowMemberCreate: Schema.boolean().default(true)
+      .description('允许普通群成员发起群投票；关闭后只有 owners.json 里的服主能发起'),
+    defaultDurationMinutes: Schema.number().min(1).max(43200).default(1440)
+      .description('发起时没写截止时间用的默认有效期（分钟，默认 1440 = 24 小时）'),
+    minDurationSeconds: Schema.number().min(5).max(86400).default(30)
+      .description('群投票最短有效期（秒，默认 30 秒）'),
+    maxDurationDays: Schema.number().min(1).max(30).default(7)
+      .description('群投票最长有效期（天，默认 7 天；延期后也不能超过这个总上限）'),
+    maxOptions: Schema.number().min(2).max(12).default(12)
+      .description('一个投票最多有几个选项（2–12，默认 12）'),
+    optionMaxChars: Schema.number().min(10).max(80).default(40)
+      .description('每个选项最多多少个字符（默认 40）'),
+    maxSelectable: Schema.number().min(1).max(12).default(5)
+      .description('限定多选时每人最多可选几项（默认 5；不能超过 maxOptions）'),
+    defaultAnonymous: Schema.boolean().default(true)
+      .description('发起时没说明公开设置，默认不公开投票人（默认 true）'),
+    maxActivePerGroup: Schema.number().min(1).max(20).default(1)
+      .description('同一个群最多同时进行几个群投票（默认 1）；大于 1 后所有投票/改票/撤票/结果/结束等命令都必须带投票编号'),
+    maxCreatePerMemberPerDay: Schema.number().min(1).max(1000).default(5)
+      .description('每位群成员每天最多发起几次群投票（按主机本地自然日，默认 5）'),
+    descriptionMaxChars: Schema.number().min(20).max(1000).default(200)
+      .description('投票说明最多多少个字符（默认 200）'),
+    historyMaxPerGroup: Schema.number().min(10).max(1000).default(100)
+      .description('每个群最多保留多少个已结束/取消的投票（默认 100；进行中的永不裁剪）'),
+    historyRetentionDays: Schema.number().min(1).max(3650).default(90)
+      .description('已结束/取消的投票最多保留多少天（默认 90 天）'),
+    confirmTimeoutSeconds: Schema.number().min(30).max(3600).default(300)
+      .description('需要确认的发起预览多久过期（秒，默认 300）'),
+    maxSendPerMinute: Schema.number().min(1).max(20).default(2)
+      .description('异步终局公告每群每分钟最多主动发送几条（默认 2，给群服互通留余量；官方约 20）'),
+    maxSendPerDay: Schema.number().min(1).max(1000).default(100)
+      .description('异步终局公告每群每天最多主动发送几条（默认 100，给群服互通默认 900 留余量；官方约 1000）'),
+  }).description('QQ 群意见投票（独立，只做意见汇总）'),
 
   adapter: Schema.union(['local', 'panel']).default('local')
     .description('写操作走哪条路：local=本机直接跑脚本（默认）；panel=通过 Pterodactyl 面板的 HTTP API 启停/发指令'),
@@ -1149,6 +1209,7 @@ export function apply(ctx, config) {
     } catch (error) { }
   }, 8000)
   // 面板读写用：内存里存一份当前配置，作为 settings/configEditor 都不可用时的兜底。
+  let groupPollService = null
   let liveConfig = {
     server: Object.assign({ rconPort: 25575, rconPassword: '' }, (config && config.server) || {}, { dir: serverDir }),
     persona: Object.assign({ enabled: true, name: '小铜', text: '', scope: 'qq' }, (config && config.persona) || {}),
@@ -1178,6 +1239,7 @@ export function apply(ctx, config) {
       enabled: false, directThreshold: 2, approveNeed: 2, rejectNeed: 1,
       timeoutSeconds: 60, cooldownSeconds: 60,
     }, (config && config.time) || {}),
+    groupPoll: normalizeGroupPollConfig((config && config.groupPoll) || {}),
   }
   // 启动时先把天气投票配置写到服务器 config/mcai-weather.json；mod 每次 /weather 都读这个文件。
   writeWeatherConfig(serverDir, liveConfig.weather)
@@ -1188,6 +1250,7 @@ export function apply(ctx, config) {
       writeVoteConfig(opsDir, liveConfig.vote)
       setProtectedPaths(liveConfig.vote && liveConfig.vote.protectedPaths)
       writeWeatherConfig(paths.serverDir, liveConfig.weather)
+      if (groupPollService) void groupPollService.refresh()
     },
   }
   // 启动时先落一份，保证脚本读到的是当前设置
@@ -1208,6 +1271,50 @@ export function apply(ctx, config) {
     isWindows: process.platform === 'win32',
     nodeActions: NODE_ACTIONS,
     panel: (liveConfig && liveConfig.panel) || {},
+  })
+
+  // ── QQ 群意见投票（独立工具 group_poll，纯 Node 状态机 + 主动终局公告 outbox）──
+  // 只把已结束/取消的异步公告发回原群；不经过 mc_server，不触碰任何模组或服务器动作。
+  const groupPollLog = (message) => {
+    try { appendFileSync(join(opsDir, 'data', 'group-poll.log'), new Date().toISOString() + ' ' + message + '\n') }
+    catch { /* 日志写不了不影响投票 */ }
+  }
+  const readQqPollCredentials = () => {
+    const bridgeCfg = (liveConfig && liveConfig.bridge) || {}
+    const auto = readQqbotCredentials()
+    return {
+      appId: String(bridgeCfg.appId || (auto && auto.appId) || '').trim(),
+      appSecret: String(bridgeCfg.appSecret || (auto && auto.appSecret) || '').trim(),
+    }
+  }
+  groupPollService = new GroupPollService({
+    filePath: join(opsDir, 'data', GROUP_POLL_FILE_NAME),
+    timeZone: undefined,
+    getConfig: () => (liveConfig && liveConfig.groupPoll) || DEFAULT_GROUP_POLL_CONFIG,
+    getOwners: () => readOwners(),
+    sender: createQqPollOutboxSender({ readCredentials: readQqPollCredentials }),
+    logger: groupPollLog,
+  })
+  ctx.effect(() => {
+    let disposed = false
+    let retryTimer = null
+    let retryDelay = 5000
+    const begin = () => {
+      if (disposed) return
+      void groupPollService.start().then(() => { retryDelay = 5000 }).catch((error) => {
+        groupPollLog('[group-poll] 启动恢复失败，稍后重试：' + clipLogMessage(shortErrorMessage(error)))
+        if (disposed) return
+        retryTimer = setTimeout(begin, retryDelay)
+        if (retryTimer.unref) retryTimer.unref()
+        retryDelay = Math.min(60000, retryDelay * 2)
+      })
+    }
+    begin()
+    return () => {
+      disposed = true
+      if (retryTimer) { try { clearTimeout(retryTimer) } catch { } retryTimer = null }
+      try { groupPollService.stop() } catch { }
+    }
   })
 
   // ── 群服互通的目标群：配置 → 上次记住 → 本地捕获（qq-keys.txt）三层兜底 ──
@@ -2115,6 +2222,137 @@ export function apply(ctx, config) {
     },
   }))
 
+  // ── group_poll：QQ 群多选/意见投票（与 mc_server 权限放行投票完全独立）──
+  ctx.effect(() => tools.register({
+    name: 'group_poll',
+    description: GROUP_POLL_TOOL_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['command', 'create', 'confirm', 'vote', 'withdraw', 'result', 'end', 'cancel', 'extend'],
+          description: '要执行的群投票操作；短命令用 command，自然语言发起用 create，确认预览用 confirm',
+        },
+        text: {
+          type: 'string',
+          description: '仅 action=command：用户这一条消息的原文（严格短命令，原样传，不要改写）',
+        },
+        title: { type: 'string', description: 'action=create：投票标题（1–60 个字符）' },
+        options: {
+          type: 'array', items: { type: 'string' },
+          description: 'action=create：2–12 个不重复选项，每项 1–40 个字符；不要把普通标点误当分隔符',
+        },
+        description: { type: 'string', description: 'action=create：可选说明' },
+        deadlineText: {
+          type: 'string',
+          description: 'action=create：用户说的截止时间原文，例如“30 分钟后”“明晚 18:00”“2026-12-21 18:00”，不要自己换算成时间戳；没说就省略',
+        },
+        maxSelectable: {
+          type: 'integer',
+          description: 'action=create：每人最多选几项；单选传 1，明确开启多选传 K。没说就省略，让插件生成默认预览',
+        },
+        anonymous: {
+          type: 'boolean',
+          description: 'action=create：true=不公开投票人，false=公开投票人（仅展示昵称）。没说就省略，让插件生成默认预览',
+        },
+        minVoters: {
+          type: 'integer',
+          description: 'action=create：至少多少人参与才达到参与门槛；0 表示不设门槛。没说就省略，让插件生成默认预览',
+        },
+        pollId: {
+          type: 'string',
+          description: '要操作的投票编号（#3 里的 3）。未省略时用字符串；多个进行中投票或允许并行时必须提供',
+        },
+        choices: {
+          type: 'array', items: { type: 'integer' },
+          description: 'action=vote：从 1 开始的选项编号列表；单选 1 项，限定多选 1–K 项。不可只传格式正确的那一部分',
+        },
+        extendText: {
+          type: 'string',
+          description: 'action=extend：延期时长原文（如“30 分钟”）或“到 2026-12-21 18:00”。延期是在原截止时间上加时长，或改为明确的新截止时间',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    timeoutMs: 30000,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      try {
+        // 身份只信 DSH 当前 QQ 会话的可信入站消息 + qqbot 会话映射；绝不读 args 里的 actor/openid。
+        const trusted = resolveTrustedGroupPollPrincipal({ agent: exec && exec.agent })
+        if (!trusted.ok) return { ok: false, text: trusted.error || '无法确认你的 QQ 群身份，这次没有处理任何群投票。' }
+        const a = args && typeof args === 'object' ? args : {}
+        const action = String(a.action || '')
+        let result = null
+        if (action === 'command') {
+          // 短命令必须用可信入站正文本身，不能用模型可能在提示注入下改写的 a.text。
+          const text = String(trusted.message.content || '')
+          result = await groupPollService.command(trusted.principal, text, {
+            requestKey: trusted.createKey,
+            createRequestKey: trusted.createKey,
+            confirmRequestKey: trusted.requestKey,
+            extendRequestKey: trusted.requestKey,
+            confirmText: trusted.message.content,
+          })
+        } else if (action === 'create') {
+          const params = {
+            title: a.title,
+            options: a.options,
+            description: a.description,
+            deadlineText: a.deadlineText,
+          }
+          if (a.maxSelectable !== undefined) params.maxSelectable = a.maxSelectable
+          if (a.minVoters !== undefined) params.minVoters = a.minVoters
+          if (a.anonymous !== undefined) params.anonymous = a.anonymous
+          result = await groupPollService.create(trusted.principal, params, { requestKey: trusted.createKey })
+        } else if (action === 'confirm') {
+          result = await groupPollService.confirm(trusted.principal, { requestKey: trusted.requestKey, confirmText: trusted.message.content })
+        } else if (action === 'vote') {
+          result = await groupPollService.vote(trusted.principal, { pollId: a.pollId, choices: a.choices })
+        } else if (action === 'withdraw') {
+          result = await groupPollService.withdraw(trusted.principal, { pollId: a.pollId })
+        } else if (action === 'result') {
+          result = await groupPollService.result(trusted.principal, { pollId: a.pollId })
+        } else if (action === 'end') {
+          result = await groupPollService.end(trusted.principal, { pollId: a.pollId })
+        } else if (action === 'cancel') {
+          result = await groupPollService.cancel(trusted.principal, { pollId: a.pollId })
+        } else if (action === 'extend') {
+          const extendText = String(a.extendText || a.deadlineText || '').trim()
+          let input
+          if (/^到\s*/.test(extendText)) input = { pollId: a.pollId, mode: 'until', deadlineText: extendText.replace(/^到\s*/, '') }
+          else if (a.deadlineText && !a.extendText) input = { pollId: a.pollId, mode: 'until', deadlineText: String(a.deadlineText) }
+          else input = { pollId: a.pollId, mode: 'by', durationText: extendText }
+          result = await groupPollService.extend(trusted.principal, input, { requestKey: trusted.requestKey })
+        } else {
+          return { ok: false, text: 'group_poll 不支持的 action：' + action }
+        }
+        if (!result || typeof result !== 'object') return { ok: false, text: '群投票没有返回结果，这次没有确认任何改动。' }
+        return { ok: result.ok !== false, text: typeof result.text === 'string' ? result.text : '' }
+      } catch (error) {
+        groupPollLog('[group-poll] 工具执行失败：' + clipLogMessage(shortErrorMessage(error)))
+        return { ok: false, text: '群投票这次没有处理成功，没有确认任何改动。请稍后再试。' }
+      }
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          text: { type: 'string' },
+        },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => {
+        const v = value && typeof value === 'object' ? value : { ok: false, text: String(value) }
+        return [{ type: 'text', text: String(v.text || '') }]
+      },
+    },
+  }))
+
   // QQ 侧根会话强制用 danger-full-access。
   // 会话权限在创建时就定格了，只改 defaultPreset 追不到老会话，于是老群会话一直
   // 停在 workspace-write：pwsh 在该模式下起不来（0xC0000142），每次都申请提权 -> 群里点允许。
@@ -2162,6 +2400,22 @@ export function apply(ctx, config) {
     const id = exec.agent && exec.agent.id ? String(exec.agent.id) : ''
     // /mc-exchange 的会话只输出 JSON：工具在 agent setup 里已经尽量屏蔽，这里再兜底拒绝一次。
     if (exchangeSessionTask(id)) return '这个会话只输出 JSON，不能调用工具。'
+    // 群意见投票独立于 mc_server 权限放行和 AI 时长门槛：只做意见汇总，工具内部自行核验 QQ 群身份、发起权限与限流。
+    if (exec.name === 'group_poll') return undefined
+    // 群投票私有状态里有 openid → 当前选票，不能被通用文件工具读进模型上下文。
+    // 不再依赖 isLocalSession/可信身份是否解析成功：身份异常时 fail-closed，本地直接操作文件仍可用。
+    if (exec.name === 'read' || exec.name === 'grep' || exec.name === 'pwsh') {
+      const pollArgs = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {}
+      let touchesPrivate = false
+      if (exec.name === 'pwsh') {
+        touchesPrivate = isGroupPollPrivateCommand(String(pollArgs.command || ''))
+      } else {
+        touchesPrivate = isGroupPollPrivatePath(pollArgs.file_path || pollArgs.path || '', paths.serverDir)
+      }
+      if (touchesPrivate) {
+        return '群投票的私有选票/限流数据只能由插件内部使用，不能通过文件或命令工具读取。公开汇总请用 group_poll 查询。'
+      }
+    }
     if (isLocalSession(id)) return undefined
     // 白名单新玩家（游戏时长不足）：AI 只能聊天和查询，不能碰服务器
     if (playtimeGatedSessions.has(id)) {
@@ -2362,14 +2616,20 @@ async function handleConfigRoute(req, res, services, fallbackConfig) {
         const descValue = backup && isDefaultPluginConfig(desc.value) && !isDefaultPluginConfig(backup)
           ? Object.assign({}, desc.value, backup)
           : desc.value
-        return send(200, { ns: String(desc.ns), value: descValue, revision: desc.revision, via: 'settings', owners, bridgeState: readBridgeState(), whitelistState: readWhitelistState(paths.serverDir) })
+        const value = descValue && typeof descValue === 'object'
+          ? Object.assign({}, descValue, { groupPoll: normalizeGroupPollConfig(descValue.groupPoll) })
+          : descValue
+        return send(200, { ns: String(desc.ns), value, revision: desc.revision, via: 'settings', owners, bridgeState: readBridgeState(), whitelistState: readWhitelistState(paths.serverDir) })
       }
       // 找不到配置条目时用「内存 + 备份」兜底：更新插件后条目可能暂时缺失，
       // 不能让面板显示成一堆默认值（用户一保存就真把默认值写回去了）。
       const backup = readConfigBackup(paths.serverDir)
       const whitelistState = readWhitelistState(paths.serverDir)
       const fallbackValue = backup ? Object.assign({}, fallbackConfig.get(), backup) : fallbackConfig.get()
-      return send(200, { ns: '', value: fallbackValue, revision: 0, via: 'memory', owners, bridgeState: readBridgeState(), whitelistState })
+      const value = fallbackValue && typeof fallbackValue === 'object'
+        ? Object.assign({}, fallbackValue, { groupPoll: normalizeGroupPollConfig(fallbackValue.groupPoll) })
+        : fallbackValue
+      return send(200, { ns: '', value, revision: 0, via: 'memory', owners, bridgeState: readBridgeState(), whitelistState })
     }
     if (req.method !== 'POST') return send(405, { error: '只支持 GET / POST' })
 
@@ -2406,6 +2666,16 @@ async function handleConfigRoute(req, res, services, fallbackConfig) {
     // 免门槛游戏名同理
     if (body && body.ai && typeof body.ai.trustedPlayers === 'string') {
       body.ai.trustedPlayers = body.ai.trustedPlayers.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)
+    }
+    // 新版设置页的群投票配置：如果旧页面没带这个命名空间，保留当前值，别被 schema 默认值冲掉。
+    if (body && typeof body === 'object' && body.groupPoll === undefined) {
+      const current = (fallbackConfig.get() || {}).groupPoll
+      if (current) body.groupPoll = normalizeGroupPollConfig(current)
+    }
+    if (body && body.groupPoll !== undefined) {
+      const checked = validateGroupPollConfigInput(body.groupPoll)
+      if (!checked.ok) return send(400, { error: checked.error })
+      body.groupPoll = checked.config
     }
 
     if (desc) {
@@ -2545,6 +2815,12 @@ function renderAbilities() {
     '  **所有玩家都能用，不要回复「只有服主能做」**。玩家需要先用 bind-player 绑定游戏名并且当前在游戏里；',
     '  服主/控制台直接执行。在线 ≤2 人直接生效，≥3 人时游戏内会广播投票（其他玩家输入 /vote yes）。',
     '- 其它常用 action：status、players、logs、say、gamemode、my-players、bind-player、vote-start / vote-approve / vote-status。',
+    '',
+    '## QQ 群意见投票（独立工具 group_poll，只做意见汇总）',
+    '- 与 mc_server 的 vote-* 放权投票、游戏内天气/时间投票完全无关；群投票结果绝不自动放权、执行命令或改白名单。',
+    '- 发起、投票、改票、撤票、看结果、结束、取消、延期都用 group_poll，不要把群投票塞进 mc_server 参数。',
+    '- 严格短命令（投 2、改票 2、撤票、投票结果、看票、结束投票、取消投票、延期 30 分钟、确认发布、发起投票：标题｜选项1｜选项2）用 action=command 原样传 text；自然语言发起用 action=create 整理参数，身份、群号、权限、票数、时间和匿名由工具确定性校验。',
+    '- 时间或选项有歧义、重复、太少时先追问；工具返回预览时原样展示，只有本人明确回复确认才调用 confirm。工具返回 ok:false 时绝不能声称发起或投票成功；返回空文本时不要回复群投票提示。',
   ].join('\n')
 }
 

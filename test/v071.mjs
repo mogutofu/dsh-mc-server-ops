@@ -1,4 +1,5 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   Config, normalizeTimeArg, readPlaytimeMinutes, writeConfigBackup, readConfigBackup,
@@ -19,6 +20,12 @@ check('time.directThreshold 默认 2', c.time.directThreshold === 2)
 check('time.timeoutSeconds 默认 60', c.time.timeoutSeconds === 60)
 check('ai.playtimeGate 默认开启', c.ai.playtimeGate === true)
 check('ai.minPlaytimeMinutes 默认 60', c.ai.minPlaytimeMinutes === 60)
+check('groupPoll.enabled 默认开启', c.groupPoll.enabled === true)
+check('groupPoll 默认 24 小时', c.groupPoll.defaultDurationMinutes === 1440)
+check('groupPoll 默认不公开投票人', c.groupPoll.defaultAnonymous === true)
+check('groupPoll 默认最多 12 项 / 多选 5 项', c.groupPoll.maxOptions === 12 && c.groupPoll.maxSelectable === 5)
+check('groupPoll 默认单群 1 个 / 每人每天 5 次', c.groupPoll.maxActivePerGroup === 1 && c.groupPoll.maxCreatePerMemberPerDay === 5)
+check('旧配置未写 groupPoll 时 Config 自动补齐，旧值仍在', Config({ time: { enabled: true } }).groupPoll.enabled === true && Config({ time: { enabled: true } }).time.enabled === true)
 
 // ── B. 时间参数 ──
 check('day → 1000', normalizeTimeArg('day')?.ticks === 1000)
@@ -31,8 +38,7 @@ check('乱填写 null', normalizeTimeArg('abc') === null)
 check('空串 null', normalizeTimeArg('') === null)
 
 // ── C. 游戏时长 ──
-const dir = 'D:\\server\\tmp\\v071-test'
-rmSync(dir, { recursive: true, force: true })
+const dir = mkdtempSync(join(tmpdir(), 'dsh-mc-ops-v071-gate-'))
 mkdirSync(join(dir, 'world', 'stats'), { recursive: true })
 writeFileSync(join(dir, 'server.properties'), 'white-list=true\nenforce-whitelist=false\n', 'utf8')
 writeFileSync(join(dir, 'usercache.json'), JSON.stringify([{ name: 'Steve', uuid: '11111111-1111-1111-1111-111111111111' }]), 'utf8')
@@ -106,8 +112,7 @@ check('QQ 门槛 0 分钟也放行', playtimeGateForQqFor('QQ-PLAYER', { minPlay
 writeFileSync(join(dir, 'server.properties'), 'white-list=true\n', 'utf8')
 
 // ── D. 配置备份 ──
-const bdir = 'D:\\server\\tmp\\v071-cfg'
-rmSync(bdir, { recursive: true, force: true })
+const bdir = mkdtempSync(join(tmpdir(), 'dsh-mc-ops-v071-cfg-'))
 mkdirSync(join(bdir, 'ops', 'data'), { recursive: true })
 check('没有备份时读到 null', readConfigBackup(bdir) === null)
 check('默认配置判定', isDefaultPluginConfig(Config({})) === true)
